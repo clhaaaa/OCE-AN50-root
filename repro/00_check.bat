@@ -1,82 +1,49 @@
 @echo off
-chcp 65001 >nul 2>&1
-title ç¯å¢ƒæ£€æŸ¥ - LIO-AL00
+title OCE-AN50 ×´Ì¬¼ì²é
 cd /d "%~dp0"
-set "ADB=C:\Users\Administrator\adb\adb.exe"
+set "ADB=%~dp0..\adb.exe"
 if not exist "%ADB%" set "ADB=adb"
 
 echo ============================================================
-echo        ç¯å¢ƒæ£€æŸ¥   LIO-AL00 / CVE-2026-43499
+echo   OCE-AN50 (Mate 40E) ×´Ì¬¼ì²é
+echo ============================================================
+
+"%ADB%" devices -l
+echo.
+
+echo   »úĞÍ/ÏµÍ³/Æ½Ì¨:
+"%ADB%" shell "getprop ro.product.model; getprop ro.build.display.id; getprop ro.board.platform"
+echo.
+echo   ÄÚºË: %KVER%
+"%ADB%" shell "cat /proc/version"
+echo.
+echo   boot_id / uptime:
+"%ADB%" shell "cat /proc/sys/kernel/random/boot_id; cat /proc/uptime"
+echo.
+
+echo   --- ashmem ½Úµã (OCE: shell ¿ÉÓÃµÄÊÇ /dev/ashmem^<boot_id^>, 10:118) ---
+"%ADB%" shell "ls -l /dev/ashmem* 2>&1"
+echo.
+
+echo   --- exploit ²ĞÁô ---
+"%ADB%" shell "ls -l /data/local/tmp/exp.log /data/local/tmp/.cve_miscfops_poison 2>&1"
+echo.
+
+echo   --- root Í¨µÀ (hu) ---
+"%ADB%" push "%~dp0bin\hu" /data/local/tmp/hu >nul 2>&1
+"%ADB%" shell chmod 755 /data/local/tmp/hu >nul 2>&1
+"%ADB%" shell "/data/local/tmp/hu -c id" 2>&1
+echo.
+
+echo   --- ×î½üÒ»´Î exploit ÈÕÖ¾Î²²¿ ---
+"%ADB%" shell "tail -8 /data/local/tmp/exp.log 2>&1"
+echo.
+
+echo ============================================================
+echo   ÅĞ¶¨:
+echo     * hu Êä³ö uid=0(root)        -^> ÒÑ¾­ÊÇ root
+echo     * .cve_miscfops_poison ´æÔÚ   -^> ±¾ boot ÄÚ²»ÄÜÖØÅÜ, ĞèÖØÆô
+echo     * boot_id ±»¸ÄĞ´ÊÇÕı³£µÄ       -^> ±¾·½°¸»áĞ´Ëü, ÖØÆô¼´»Ö¸´
 echo ============================================================
 echo.
-echo   adb: %ADB%
-
-rem payload
-echo   --- payload ---
-if exist "%~dp0bin\cve-2026-43499" (echo       cve-2026-43499  OK) else (echo       cve-2026-43499  ç¼ºå¤±!)
-if exist "%~dp0bin\hu" (echo       hu              OK) else (echo       hu              ç¼ºå¤±!)
-if exist "%~dp0bin\magisk-payload\arm64-v8a\magisk" (echo       magisk payload  OK) else (echo       magisk payload  ç¼ºå¤±!)
-if exist "%~dp0bin\Magisk-31.1.apk" (echo       Magisk APK      OK) else (echo       Magisk APK      ç¼ºå¤±!)
-echo.
-
-rem è®¾å¤‡
-echo   --- è®¾å¤‡ ---
-%ADB% shell getprop ro.serialno <nul > "%TEMP%\r_s.txt" 2>nul
-set "SERIAL="
-set /p SERIAL=<"%TEMP%\r_s.txt"
-if "%SERIAL%"=="" (
-  echo       è®¾å¤‡: æœªè¿æ¥
-  echo.
-  echo   æ£€æŸ¥: æ•°æ®çº¿ / adb devices
-  pause
-  exit /b 1
-)
-echo       è®¾å¤‡: %SERIAL%
-%ADB% shell cat /proc/uptime <nul > "%TEMP%\r_u.txt" 2>nul
-set "UP="
-set /p UP=<"%TEMP%\r_u.txt"
-echo       å†…æ ¸: %UP%
-%ADB% shell getprop sys.boot_completed <nul > "%TEMP%\r_bc.txt" 2>nul
-set "BC="
-set /p BC=<"%TEMP%\r_bc.txt"
-echo       å¯åŠ¨: %BC%
-
-echo.
-echo   --- æƒé™ ---
-%ADB% shell su -c id <nul > "%TEMP%\r_id.txt" 2>nul
-findstr /c:"uid=0" "%TEMP%\r_id.txt" >nul 2>&1
-if not errorlevel 1 (
-  echo       root  : OK ^(su^)
-  goto CHK_MAGISK
-)
-%ADB% shell /data/local/tmp/hu -c id <nul > "%TEMP%\r_id.txt" 2>nul
-findstr /c:"uid=0" "%TEMP%\r_id.txt" >nul 2>&1
-if not errorlevel 1 (echo       root  : OK ^(hu^)) else (echo       root  : æ—  -^> 01_exploit.bat)
-
-:CHK_MAGISK
-%ADB% shell su -c magisk -v <nul > "%TEMP%\r_mv.txt" 2>nul
-set "MV="
-set /p MV=<"%TEMP%\r_mv.txt"
-if "%MV%"=="" (
-  echo       Magisk: æœªåŠ è½½ -^> 14_magisk.bat
-) else (
-  echo       Magisk: %MV%
-  %ADB% shell su -c magisk --sqlite "SELECT * FROM settings" <nul > "%TEMP%\r_st.txt" 2>nul
-  findstr /c:"zygisk|value=1" "%TEMP%\r_st.txt" >nul 2>&1
-  if errorlevel 1 (echo       Zygisk: æœªå¯ç”¨) else (echo       Zygisk: å·²å¯ç”¨)
-  %ADB% shell su -c ls /data/adb/modules <nul > "%TEMP%\r_mod.txt" 2>nul
-  set "MODS="
-  set /p MODS=<"%TEMP%\r_mod.txt"
-  if "%MODS%"=="" (echo       æ¨¡å—  : æ— ) else (echo       æ¨¡å—  : %MODS%)
-)
-
-echo.
-echo   --- è¿›ç¨‹ ---
-%ADB% shell ps -A <nul > "%TEMP%\r_ps.txt" 2>nul
-findstr /c:"magiskd" "%TEMP%\r_ps.txt" >nul 2>&1
-if errorlevel 1 (echo       magiskd: æœªè¿è¡Œ) else (echo       magiskd: è¿è¡Œä¸­)
-findstr /c:"lspd" "%TEMP%\r_ps.txt" >nul 2>&1
-if errorlevel 1 (echo       lspd   : æœªè¿è¡Œ) else (echo       lspd   : è¿è¡Œä¸­)
-echo ============================================================
 pause
-exit /b 0
