@@ -1,173 +1,124 @@
-# LIO-AL00 One-Click Root Toolkit
+# Mate 40E (OCE-AN50) 一键 root — CVE-2026-43499 移植包
 
-> **HUAWEI Mate 30 Pro 4G (LIO-AL00) · HarmonyOS 4.2.0.136 · Linux 5.10.43 · aarch64**
-> 基于 [CVE-2026-43499](https://github.com/Linuxoid-cn/CVE-2026-43499-Poc-Analysis) 的内核提权适配 + Magisk live 安装
+> 设备：HUAWEI Mate 40E **OCE-AN50** / 麒麟 **990E** / HarmonyOS **4.2.0.192**
+> 内核：Linux **5.10.43** aarch64（2025-10-14 构建）
+> 来源：[djakh564/LIO-AL00-Proot](https://github.com/djakh564/LIO-AL00-Proot)（Mate 30 Pro 4G / 麒麟 990 5G 版）
 
-<p align="center">
-  <b>一键提权 · uid=0 · Magisk · Zygisk · LSPosed</b>
-</p>
+## 一句话结论
 
----
+**在 990E 上不需要改任何偏移值。** LIO-AL00 的整张 offset 表在 OCE-AN50 上逐项实测通过，
+本次移植改的是「怎么找到 ashmem 节点」这一处设备差异，加上构建/脚本。
 
-## 这是什么
+## 用法
 
-给 **华为 Mate 30 Pro 4G（LIO-AL00）** 做的一套完整 root 工具链：
+```
+1) 00_check.bat          看状态（设备、内核、ashmem 节点、是否已 root）
+2) 一键root.bat          提权（默认 3 轮，失败会自动重启重试）
+3) 10_root.bat id        以 root 执行命令
+4) 20_magisk.bat         Magisk 31.1 安全模式安装（能装上，但屏幕会黑，见「已知限制」）
+```
 
-- **一键提权到 uid=0**（内核漏洞利用，无需解锁 bootloader、不需要 root 权限起手）
-- **自动安装 Magisk 31.1**（live 安装到 tmpfs，不改 boot.img、不写系统分区）
-- **Zygisk + LSPosed 可用**（LSPosed 2.2.x 已验证，且它自带 **Miuix** 界面风格）
-- **拖拽式模块安装器**（把模块 zip 拖进 CMD 窗口即可）
-- **软重启**（只重启框架，Magisk live 安装不丢）
+`10_root.bat` 后面的词会整串交给 root 上下文执行，带参数直接跟：
 
-全程只用普通 `adb shell`，**不需要 `adb root`**。
+```
+10_root.bat ls -l /data/local/tmp
+10_root.bat getprop ro.build.display.id
+```
 
-## 设备与系统（适配基线）
+（注意 `hu -c` 只吃一个参数，所以脚本走的是 `hu <cmd...>` 拼接路径，别自己加 `-c`。）
 
-| 项 | 值 |
+要求：USB 调试已开、已授权本机、屏幕已解锁。**不需要** root、不需要解 BL。
+
+成功判据：
+
+```
+10_root.bat id
+# uid=0(root) gid=0(root) groups=0(root),1000(system),2000(shell) context=u:r:shell:s0
+```
+
+## 已经在真机上验证过的事实
+
+设备侧 KASLR：`base=0xffffffdde5480000`（slide `0x1dd5480000`，512 KiB 粒度）。
+
+| 验证项 | 证据 |
 |---|---|
-| 机型 | HUAWEI Mate 30 Pro 4G（**LIO-AL00**） |
-| SoC | Kirin 990 5G（arm64） |
-| 系统 | HarmonyOS 4.2.0.136（Android API 31） |
-| 内核 | **Linux 5.10.43** aarch64 |
-| 构建主机 | Windows 10/11 + adb |
-| 需要 | 已解锁屏幕、已开 USB 调试 |
-| **不需要** | root、解锁 bootloader、TWRP |
+| KASLR 泄漏 | tracefs `sched_blocked_reason`：`worker_thread+0x590/0x960`、`rcu_gp_kthread+0xb40/0x1aa8`，**符号 size 与 LIO 表一致**，互证出同一 base |
+| 写原语 | 把 `boot_id` 缓冲写成自身地址，回读 UUID 与写入值逐字节一致 |
+| 任意读 | 读 `init_task+0x810` 得到 `"swapper/"` → `INIT_TASK_OFF` / `TS_COMM_OFF` 正确 |
+| fake fops / CFI | `probe SET_NAME=0/0 GET_NAME=0/0`、`cfi write ret=35`、`cfi read ret=35`、`misc_fops` 恢复成 `ashmem_fops` |
+| task/cred | `comm="swapper/..."`、`pid=tgid=0`、`real_cred==cred==init_cred`、`tasks.next/prev` 合法 |
+| per-cpu / cred_jar | `cred_jar=0xffffff801f101e00`、8 个 `per_cpu_offset[]` 全部合法 |
+| SELinux | `hvc3: redirect live (nprim=3816 nodes=10 ALL permissive)` |
+| root | `uid=0`、`CapEff=000001ffffffffff`、`mount -t tmpfs` 成功（enforcing 下必失败） |
+| 成功率 | 单次成功约 15 s；**冷启动实测：第 1 轮在 CFI 阶段失败，自动重启后第 2 轮首次尝试即成功** |
 
-> 其他 Kirin 990 / 5.10.43 机型（如 WLZ-AN00 Nova6）偏移不同，**未适配**，请勿直接使用。
+## OCE 与 LIO 的真实差异（本次改的两处）
 
-## 使用（三步）
+1. **ashmem 节点**：Mate 40E 上 shell 能打开的是 `/dev/ashmem<boot_id>`
+   （label `ashmem_libcutils_device`，misc **10:118**）；`/dev/ashmem` 是
+   `ashmem_device`，shell 打不开。而 `/dev/hwlog_exception` 也是 **10:117** 且
+   shell 能开，原扫描逻辑会误选它 → 后续 pread/ioctl 全打到 hwlog 上。
+   - 修正：扫描时只认设备名 `ashmem*`；并新增 `ASHMEM_NODE` 环境变量覆盖。
+2. **boot_id 会被本方案改写**（写回 ctl_table 地址，LIO 文档里 `e5ff-ffff` 就是这个
+   痕迹）。boot_id 一变，`/dev/ashmem<boot_id>` 就找不到，必须靠上面那个扫描兜底，
+   否则同一个 boot 内第二次运行必然失败。
 
-```
-1) 一键root.bat        → 提权 + 装 Magisk（自动重试，日志在 logs\oneclick_*.log）
-2) 模块加载器.bat      → 拖入模块 zip 安装（输入 1 继续 / 0 退出并软重启）
-3) soft_reboot.bat     → 装完模块后软重启（Magisk 不会丢）
-```
+## 已知限制（与 LIO 相同）
 
-辅助脚本：
+- **重启后失效**：Magisk / relay 都是 live 状态，每次开机需要重跑 `一键root.bat`。
+- **单轮不是 100% 成功**：写原语是竞态，可能整轮空转（本机冷启动第一次就碰到：
+  `cfi stage failed step=4 errno=25`，`misc_fops` 没被写进去）。脚本默认 **3 轮**，
+  每轮失败会自动 `adb reboot` 换 boot 再试（这是必须的：失败轮可能弄脏 `misc_fops`）。
+  所以最坏情况大约要 3~5 分钟、重启 2 次。
+- 开机等待最多 4 分钟；超时会提示你去看屏幕（可能需要解锁 / 点「允许 USB 调试」）。
+- `getenforce` 仍显示 `Enforcing`，这是设计如此（伪造 policydb，不是改 enforcing 开关）。
+- 失败的尝试可能把 `misc_fops` 弄脏，脚本会写 `.cve_miscfops_poison` 并强制换 boot。
+- **★ root 之后图形栈会坏，这是本方案最硬的限制**（已用 A/B 证实）：
+  同一次开机内，`uptime 48 s` 未 root 时 `screencap` 正常（15427 字节），
+  root 后 45 秒（`uptime 93 s`）就变成 rc=1、0 字节。根因是 fake policydb 让 TEE
+  会话全灭（`tzdriver ... open session failed code=0xffff0000` /
+  `dev_secinfo ... ret=0x8ff70031`，报错的是 kworker，说明是通道级失效），
+  而 hisi 的 ion 图形分配要过 TEE → `GraphicBufferAllocator: Failed to allocate ...
+  error=5 (EIO)`。
+  - 后果：**已存在的窗口继续显示，但任何新窗口都是黑的**（打开设置、安装器、
+    新 App 都会黑屏）。桌面看着正常只是因为它早就抓着 buffer 了。
+  - **无法通过配置规避**：`SVC_PERM`（hvc3 假 policydb）正是拿到 root 的前提
+    （`fops.c:2239`：init 域 execve 全靠它），关掉就没 root。二选一。
+  - 所以：**把 root 当命令行工具用，短时、用完重启**；别指望同时操作手机界面。
+- **Magisk 能装上，但实际不可用**：magiskd 起来、`su -c id` 直接给 `uid=0(root)`、
+  `magisk --install-module` 能装模块、72 秒内 pid 全未变——这些都在 990E 上实测通过。
+  但管理器 APK 装不上（安装页是全屏新窗口，正好撞上上面的图形失效 → 黑屏挂死），
+  Zygisk 不可用，模块脚本在 live 模式下也不会执行。
+  - `20_magisk.bat` 会跑完安装并验证 `su`，但请预期**屏幕会黑**；
+    收尾用 `adb reboot` 恢复。
+  - 上游流程（`stop`/`start` + `sys.boot_completed 0`）会在此基础上把 SF 的崩溃
+    放大成 bootfail：4 次即 `hisi_reboot`，反复触发进 **eRecovery 修复模式**
+    （adb 消失、多出 `Linux File-CD Gadget` 光驱，只能在屏幕点「重启」）。
+  - 本包给的是去掉这两步的 `bin/magisk-safe.sh`：正因为去掉了，这次没进 eRecovery。
+  - 完整证据链见 `../repo/docs/OCE-AN50-magisk.md`。
 
-| 脚本 | 作用 |
-|---|---|
-| `00_check.bat` | 查看设备/root/Magisk/Zygisk/模块状态 |
-| `10_root.bat <命令>` | 以 root 执行一条命令，例如 `10_root.bat id` |
-
-### 成功判据
-
-```
-adb shell su -c id
-# uid=0(root) gid=0(root) groups=0(root),1000(system),2000(shell)
-
-adb shell /debug_ramdisk/magisk -v
-# 31.1:MAGISK:R
-```
-
-## 实机验证状态
-
-| 功能 | 状态 | 证据 |
-|---|---|---|
-| 内核提权 uid=0 | ✅ | `hvc3: redirect live` + `exploit completed` + `su -c id` = uid=0 |
-| SELinux permissive | ✅ | 提权后 `mount -t tmpfs` 成功（enforcing 下会被拒） |
-| Magisk 31.1 live 安装 | ✅ | `magiskd` 运行、`magisk -v` = `31.1:MAGISK:R` |
-| Magisk su + 管理器授权 | ✅ | `su -c id` = uid=0，policies 表 `uid=2000/10120 policy=2` |
-| Zygisk | ✅ | 管理器显示「已启用」、`zygisk` 引擎初始化 |
-| LSPosed 2.2.1/2.2.2 | ✅ | `lspd` 运行、`/data/adb/lspd` 完整、管理器 UI 正常 |
-| 软重启保 Magisk | ✅ | 软重启前后内核 uptime 持续增长、magiskd pid 不变 |
-| 长期稳定 | ✅ | 提权 + Magisk + KSU 模块同时在线 **连续 6.8 小时** |
-
-## 已知限制
-
-1. **重启后失效**：Magisk 是 live 安装（tmpfs），每次开机需重跑 `一键root.bat`。管理器 APK、`/data/adb/magisk`、模块文件会保留。
-2. **KernelSU 不可用**（已完整验证）：
-   - 本机内核 **无 `CONFIG_KPROBES`**，SukiSU/KernelSU-Next 官方 LKM 依赖 kprobe → 加载失败；
-   - 手上的 `kernelsu_lio.ko`（LSM 版）能加载但 **uapi 协议与任何可用 ksud 都不匹配**（`KernelSU version: 0`，feature 全 `NOT_SUPPORTED`）；
-   - 要在华为上用 KSU 只能拿源码改成 **LSM hook 模式**自行编译。
-3. **`magiskpolicy --live` 被跳过**：本方案把 `selinux_state.policy` 指向伪造 policydb，与它冲突（会让 init SIGSEGV）。跳过不影响 `su`/管理器/Zygisk/LSPosed。
-4. **exploit 成功率非 100%**：单轮约 30~50%，脚本默认重启重试 3 轮。设备连续失败后需冷却 10-15 分钟。
-5. **exploit 可能让 adbd 断开**（设备本身不重启）：脚本会自动 `adb kill-server` + `start-server` 重连。
-
-## 工作原理（简述）
+## 文件
 
 ```
-1) KernelSnitch 侧信道泄漏 KASLR slide + 一个 order-3 mm_struct 页
-2) exp64 子进程用 futex/PI 链的 rb_erase 副作用完成一次 8 字节写
-   -> ashmem_misc.fops := fake_fops（payload 页里的伪造函数表）
-3) 打开 ashmem 得到 configfs 任意读写通道（16MB 块寻址）
-4) fk3: fork+unshare(CLONE_NEWUSER) 造 cred，父进程改成 uid=0/全 caps/user_ns=init
-5) hvc3: 伪造 selinux_policy（sidtab 用真的 + policydb 头副本 + permissive_map 全 1）
-   -> 全系统 permissive（getenforce 仍显示 Enforcing，属设计如此）
-6) relay 常驻 + 部署 hu 客户端 -> 任意进程 `hu -c/-f` 即以 root 执行
-7) 借这个 root 跑 Magisk 官方 scripts/avd_setup.sh（live 安装）
-8) Zygisk: 关键是在 magiskd **首次启动前**把 zygisk 写进 settings，否则引擎永不初始化
-```
+OCE-AN50-root/
+├── 一键root.bat        提权主入口（后台跑 + 轮询日志 + 失败重启重试）
+├── 00_check.bat        状态检查
+├── 10_root.bat         以 root 执行命令（走 hu relay）
+├── 20_magisk.bat       Magisk 31.1 安全模式安装（实验性，需输 y 确认）
+├── bin/
+│   ├── cve-2026-43499  exploit（LD_PRELOAD，含内嵌 exp64 与 hu）
+│   ├── cve-exp64       32/64 位 stamp 子进程（仅参考，已内嵌）
+│   ├── hu              root relay 客户端
+│   ├── magisk-safe.sh  Magisk live 安装脚本（去掉 stop/start zygote 的改造版）
+│   ├── magisk-prep.sh / magisk-run.sh / magisk-grant.sh   设备端小脚本
+│   ├── magisk-payload/ Magisk 31.1 全套二进制 + assets
+│   └── Magisk-31.1.apk 管理器
+└── logs/               每次运行的日志
 
-## 目录结构
-
-```
-.
-├── repro/                    复现包（脚本 + 二进制 + 文档）
-│   ├── 一键root.bat          提权 + Magisk（主入口）
-│   ├── 模块加载器.bat        拖拽安装模块
-│   ├── soft_reboot.bat       软重启
-│   ├── 00_check.bat          状态检查
-│   ├── 10_root.bat           root 命令
-│   ├── bin/                  payload（exploit / hu / Magisk payload / APK）
-│   ├── src/                  可复用源码（hu.c / load_ko_lio.c）
-│   ├── ENV.md                环境变量总表
-│   ├── HU_PROTOCOL.md        root 通道协议 + Python/Node 客户端示例
-│   └── VERIFIED.md           逐项验证记录
-├── lion-port/                移植工程源码（C）
-│   ├── src/targets/LIO-AL00/ 目标偏移与实现
-│   └── build_all.bat         构建脚本（需 Android NDK）
-└── docs/                     踩坑总记录等
-```
-
-## 从源码构建
-
-需要 **Android NDK r29**（`clang --target=aarch64-linux-android31`，注意新版 NDK 没有 `*-clang` wrapper）：
-
-```bat
-cd lion-port
-build_all.bat
-:: 产物: build\LIO-AL00\bin\{cve-2026-43499, cve-exp64, hu}
+源码在 ../repo/lion-port（新增 src/targets/OCE-AN50/ 与 build.sh），
+移植记录见 ../repo/docs/OCE-AN50-port.md，Magisk 实测记录见 ../repo/docs/OCE-AN50-magisk.md
 ```
 
 ## 免责声明
 
-> 本项目**仅用于安全研究、漏洞分析与自有设备的学习测试**。
-> 未经授权对他人设备实施提权、入侵或破坏可能违反法律法规，后果自负。
-> 作者不对任何滥用或由此产生的损失负责。使用前请确认你拥有该设备的合法处置权。
-
-## 致谢
-
-### 一、上游框架与漏洞分析
-
-| 项目 / 作者 | 贡献 |
-|---|---|
-| **[IonStack-HW](https://github.com/qwe28256/IonStack-HW)**（qwe28256） | **本移植的直接上游**。DAC + MAC 全放行框架，整个 exploit 链路（KernelSnitch 侧信道 → exp64 写原语 → configfs 任意读写 → fk3 cred 接管 → hvc3 SELinux 伪装 → relay/hu）都源于此 |
-| **[Hagisk](https://github.com/qwe28256/Hagisk)**（qwe28256） | 基于 Magisk 二次开发的 **HUAWEI 设备 suu daemon** 项目。早前探索过这条管理器路线，其设计帮助确认了「华为机型应走 Magisk 路线」 |
-| **[lyydm](https://github.com/lyydm)**（酷安「飞奔的手机」） | 提供部分思路与源码参考 |
-| **[Linuxoid-cn/CVE-2026-43499-Poc-Analysis](https://github.com/Linuxoid-cn/CVE-2026-43499-Poc-Analysis)** | 漏洞公开分析与 PoC |
-| **[x-spy/CVE-2026-43499-popsicle](https://github.com/x-spy/CVE-2026-43499-popsicle)** | 同漏洞的另一套适配实现，交叉参考 |
-| **[Colorful-glassblock/duchamp-root](https://github.com/Colorful-glassblock/duchamp-root)** | 同漏洞的另一套适配实现 |
-| **[woshimaniubi8/CVE-2026-43499-root-KernelSU](https://github.com/woshimaniubi8/CVE-2026-43499-root-KernelSU)** | 内嵌 ksud 的 KernelSU 集成思路。本项目据此完整验证了 **KSU 在 LIO-AL00 上不可行**（缺 `CONFIG_KPROBES` + uapi 不匹配），为后来者省掉重复踩坑 |
-
-### 二、管理器与组件
-
-| 项目 / 作者 | 贡献 |
-|---|---|
-| **[topjohnwu/Magisk](https://github.com/topjohnwu/Magisk)**（John Wu） | `magisk-43499-device.sh` 移植自官方 v31.1 的 `scripts/avd_setup.sh`；本项目分发其 arm64 二进制与管理器 APK |
-| **[Winkmoon](https://github.com/Winkmoon)** | 提供 `magisk-43499-device.sh`（Magisk live 安装脚本的 43499 移植版），让「已有 root 的调试机」能临时装上 Magisk —— 这是 Magisk 在华为上跑通的关键一环 |
-
-### 三、其它
-
-- **Android NDK / LLVM clang** 工具链 —— 交叉编译 exploit 本体
-- **华为 HarmonyOS 4.2.0.136 固件**（研究目标，未做任何分发）
-- 以及踩坑过程中提供思路与反馈的朋友
-
----
-
-> 说明：本仓库**不包含**任何华为固件或闭源代码；分发的 Magisk 组件遵循 GPL-3.0；
-> exploit 代码仅供安全研究，详见文末免责声明。
-
-## License
-
-**GPL-3.0**（因为分发了 Magisk 的二进制组件，必须沿用 GPL-3.0）。详见 [LICENSE](LICENSE)。
+仅用于**自有设备**的安全研究与学习测试。对非授权设备使用可能违法，后果自负。
